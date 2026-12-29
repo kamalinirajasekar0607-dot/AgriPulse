@@ -1,0 +1,262 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Preserves the single authorized Firebase Administrator account configured in .env
+    function isAuthorizedAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'kamalinirajasekar0607@gmail.com';
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasRole(expectedRole) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && currentUserDoc().role == expectedRole;
+    }
+
+    function isFarmer() {
+      return hasRole('farmer');
+    }
+
+    function isBuyer() {
+      return hasRole('buyer');
+    }
+
+    // Validates that a harvest lot has remaining shelf-life (> 0 hrs) according to its
+    // persisted assessment and, when present, its ML daily prediction.
+    function lotNotExpired(lotData) {
+      return lotData.freshness is map
+        && lotData.freshness.estimatedShelfLifeHours is number
+        && lotData.freshness.estimatedShelfLifeHours > 0
+        && (
+          !('currentPrediction' in lotData)
+          || lotData.currentPrediction == null
+          || (
+            lotData.currentPrediction is map
+            && lotData.currentPrediction.estimatedRemainingHours is number
+            && lotData.currentPrediction.estimatedRemainingHours > 0
+          )
+        );
+    }
+
+    // Users collection:
+    // - Self-registration ONLY allows 'farmer' or 'buyer' (never 'admin').
+    // - Users cannot escalate their own role or verified status.
+    // - Only the authorized Admin can read all user profiles or modify verified flags.
+    // - Farmers can read buyer profiles for Smart Buyer Matching.
+    match /users/{userId} {
+      allow read: if isAuthorizedAdmin()
+        || (isSignedIn() && request.auth.uid == userId)
+        || (isFarmer() && resource.data.role == 'buyer');
+
+      allow create: if isSignedIn()
+        && request.auth.uid == userId
+        && request.resource.data.id == userId
+        && (
+          request.resource.data.role in ['farmer', 'buyer']
+          || (isAuthorizedAdmin() && request.resource.data.role == 'admin')
+        );
+
+      allow update: if isAuthorizedAdmin()
+        || (
+          isSignedIn()
+          && request.auth.uid == userId
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.verified == resource.data.verified
+        );
+
+      allow delete: if isAuthorizedAdmin();
+    }
+
+    // Harvest lots:
+    // - Admin and signed-in Buyers can browse marketplace harvests; Farmers can read ONLY their own harvests.
+    // - Only Farmers can create lots under their own farmerId with positive quantity and price.
+    // - Farmers can update ONLY status, stock restoration (quantityKg <= originalQuantityKg),
+    //   and ML freshness/prediction fields on their own lots (never ownership, pricing, or confirmed initialAnalysis);
+    // - Buyers can atomically decrement available quantityKg during an order ONLY on open, non-expired lots,
+    //   marking status 'ordered' when quantityKg reaches 0 or keeping it open when partial stock remains.
+    match /harvestLots/{lotId} {
+      allow read: if isAuthorizedAdmin()
+        || isBuyer()
+        || (isFarmer() && resource.data.farmerId == request.auth.uid);
+
+      allow create: if isFarmer()
+        && request.resource.data.farmerId == request.auth.uid
+        && request.resource.data.quantityKg is number
+        && request.resource.data.quantityKg > 0
+        && request.resource.data.pricePerKg is number
+        && request.resource.data.pricePerKg > 0
+        && request.resource.data.status in ['available', 'matched'];
+
+      allow update: if isAuthorizedAdmin()
+        || (
+          isFarmer()
+          && resource.data.farmerId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status',
+            'quantityKg',
+            'freshness',
+            'storageEnvironment',
+            'initialAnalysis',
+            'currentPrediction',
+            'predictionHistory',
+            'dailyTimeline'
+          ])
+          && request.resource.data.farmerId == resource.data.farmerId
+          && request.resource.data.pricePerKg == resource.data.pricePerKg
+          && request.resource.data.quantityKg is number
+          && request.resource.data.quantityKg >= 0
+          && (
+            !('originalQuantityKg' in resource.data)
+            || resource.data.originalQuantityKg == null
+            || (
+              resource.data.originalQuantityKg is number
+              && request.resource.data.quantityKg <= resource.data.originalQuantityKg
+            )
+          )
+          && (
+            request.resource.data.status == resource.data.status
+            || request.resource.data.status in ['available', 'matched', 'completed']
+          )
+          && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['initialAnalysis'])
+            || !('initialAnalysis' in resource.data)
+            || resource.data.initialAnalysis == null
+            || !(resource.data.initialAnalysis is map)
+            || !('imageConfirmed' in resource.data.initialAnalysis)
+            || resource.data.initialAnalysis.imageConfirmed != true
+          )
+        )
+        || (
+          isBuyer()
+          && resource.data.status in ['available', 'matched']
+          && lotNotExpired(resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantityKg', 'status'])
+          && request.resource.data.quantityKg is number
+          && request.resource.data.quantityKg >= 0
+          && request.resource.data.quantityKg < resource.data.quantityKg
+          && (
+            (request.resource.data.quantityKg == 0 && request.resource.data.status == 'ordered')
+            || (request.resource.data.quantityKg > 0 && request.resource.data.status in ['available', 'matched'])
+          )
+        );
+
+      allow delete: if isAuthorizedAdmin();
+    }
+
+    // Buyer smart match notifications:
+    // - Only the target Buyer or Admin can read or mark read.
+    // - Only Farmers owning the referenced harvest lot targeting a valid Buyer account (or Admin) can create alerts.
+    match /notifications/{notifId} {
+      allow read: if isAuthorizedAdmin()
+        || (isSignedIn() && resource.data.buyerId == request.auth.uid);
+
+      allow create: if isAuthorizedAdmin()
+        || (
+          isFarmer()
+          && request.resource.data.read == false
+          && request.resource.data.lotId is string
+          && request.resource.data.buyerId is string
+          && exists(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId))
+          && get(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId)).data.farmerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(request.resource.data.buyerId))
+          && get(/databases/$(database)/documents/users/$(request.resource.data.buyerId)).data.role == 'buyer'
+        );
+
+      allow update: if isAuthorizedAdmin()
+        || (
+          isSignedIn()
+          && resource.data.buyerId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        );
+
+      allow delete: if isAuthorizedAdmin();
+    }
+
+    // Orders:
+    // - Only the involved Farmer, involved Buyer, or Admin can read orders.
+    // - Buyers can create orders ONLY when atomically paired with a valid, non-expired harvestLot stock decrement
+    //   and matching farmerId, agreedPricePerKg, and valid ordered quantityKg.
+    // - Farmers can ONLY update status/updatedAt on orders for their own harvests.
+    match /orders/{orderId} {
+      allow read: if isAuthorizedAdmin()
+        || (isSignedIn() && (
+          resource.data.farmerId == request.auth.uid
+          || resource.data.buyerId == request.auth.uid
+        ));
+
+      allow create: if isBuyer()
+        && request.resource.data.buyerId == request.auth.uid
+        && request.resource.data.status == 'pending_farmer_confirmation'
+        && request.resource.data.lotId is string
+        && request.resource.data.quantityKg is number
+        && request.resource.data.quantityKg > 0
+        && exists(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId))
+        && get(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId)).data.status in ['available', 'matched']
+        && lotNotExpired(get(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId)).data)
+        && request.resource.data.farmerId == get(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId)).data.farmerId
+        && request.resource.data.agreedPricePerKg == get(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId)).data.pricePerKg
+        && request.resource.data.quantityKg <= get(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId)).data.quantityKg
+        && existsAfter(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId))
+        && getAfter(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId)).data.quantityKg
+            >= (get(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId)).data.quantityKg - request.resource.data.quantityKg - 0.01)
+        && getAfter(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId)).data.quantityKg
+            <= (get(/databases/$(database)/documents/harvestLots/$(request.resource.data.lotId)).data.quantityKg - request.resource.data.quantityKg + 0.01);
+
+      allow update: if isAuthorizedAdmin()
+        || (
+          isFarmer()
+          && resource.data.farmerId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && (
+            (resource.data.status == 'pending_farmer_confirmation' && request.resource.data.status in ['confirmed', 'declined'])
+            || (resource.data.status == 'confirmed' && request.resource.data.status in ['in_transit', 'declined'])
+            || (resource.data.status == 'in_transit' && request.resource.data.status == 'completed')
+          )
+        );
+
+      allow delete: if isAuthorizedAdmin();
+    }
+
+    // Farmer incoming order notifications:
+    // - Only created by the buyer who owns a matching verified order in /orders/{orderId} for the same farmer, lot, and quantity.
+    // - Only the target Farmer or Admin can read or mark read.
+    match /farmerNotifications/{notifId} {
+      allow read: if isAuthorizedAdmin()
+        || (isSignedIn() && resource.data.farmerId == request.auth.uid);
+
+      allow create: if isAuthorizedAdmin()
+        || (
+          isBuyer()
+          && request.resource.data.buyerId == request.auth.uid
+          && request.resource.data.read == false
+          && request.resource.data.orderId is string
+          && exists(/databases/$(database)/documents/orders/$(request.resource.data.orderId))
+          && get(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.buyerId == request.auth.uid
+          && get(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.farmerId == request.resource.data.farmerId
+          && get(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.lotId == request.resource.data.lotId
+          && get(/databases/$(database)/documents/orders/$(request.resource.data.orderId)).data.quantityKg == request.resource.data.quantityKg
+        );
+
+      allow update: if isAuthorizedAdmin()
+        || (
+          isSignedIn()
+          && resource.data.farmerId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        );
+
+      allow delete: if isAuthorizedAdmin();
+    }
+  }
+}

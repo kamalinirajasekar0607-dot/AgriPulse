@@ -1,0 +1,45 @@
+{
+  "modelName": "RandomForest-PostHarvest-Deterioration",
+  "modelVersion": "1.0.0",
+  "datasetSamples": 12000,
+  "trainSamples": 9600,
+  "testSamples": 2400,
+  "supportedCrops": [
+    "tomato",
+    "strawberry",
+    "spinach",
+    "mango",
+    "banana",
+    "okra",
+    "bell pepper",
+    "cauliflower",
+    "grapes",
+    "apple",
+    "potato",
+    "onion",
+    "orange",
+    "cucumber"
+  ],
+  "features": [
+    "base_20c_hrs",
+    "opt_temp_c",
+    "opt_rh_pct",
+    "q10",
+    "initial_condition_score",
+    "storage_temp_c",
+    "storage_humidity_pct",
+    "elapsed_days"
+  ],
+  "metrics": {
+    "freshnessScore": {
+      "mae": 2.578,
+      "rmse": 4.899,
+      "r2": 0.9574
+    },
+    "remainingShelfLifeHours": {
+      "mae": 10.47,
+      "rmse": 27.39,
+      "r2": 0.9508
+    }
+  }
+}

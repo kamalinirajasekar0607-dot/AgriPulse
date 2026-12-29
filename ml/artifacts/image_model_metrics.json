@@ -1,0 +1,57 @@
+{
+  "modelName": "MobileNetV2-Freshness-CNN",
+  "modelVersion": "1.0.0",
+  "backbone": "torchvision.models.mobilenet_v2 (IMAGENET1K_V1)",
+  "classes": [
+    "Early_Spoilage",
+    "Fresh",
+    "Spoiled"
+  ],
+  "datasetSplits": {
+    "train": 1512,
+    "val": 294,
+    "test": 294
+  },
+  "bestValAccuracy": 0.9252,
+  "bestValMacroF1": 0.926,
+  "testAccuracy": 0.9422,
+  "testMacroF1": 0.9422,
+  "perClassMetrics": {
+    "Early_Spoilage": {
+      "precision": 0.9697,
+      "recall": 0.9796,
+      "f1Score": 0.9746,
+      "support": 98
+    },
+    "Fresh": {
+      "precision": 0.8942,
+      "recall": 0.949,
+      "f1Score": 0.9208,
+      "support": 98
+    },
+    "Spoiled": {
+      "precision": 0.967,
+      "recall": 0.898,
+      "f1Score": 0.9312,
+      "support": 98
+    }
+  },
+  "confusionMatrix": [
+    [
+      96,
+      2,
+      0
+    ],
+    [
+      2,
+      93,
+      3
+    ],
+    [
+      1,
+      9,
+      88
+    ]
+  ],
+  "evaluationDurationSeconds": 40.5
+}
